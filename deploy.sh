@@ -8,11 +8,35 @@ exigir() { command -v "$1" >/dev/null || falhar "Comando necessário não encont
 
 ajuda() {
   cat <<'FIM'
-Uso: ./deploy.sh [--check | --help]
-Execute na raiz do projeto. As opções vêm do ambiente ou do .env local.
+Uso: ./deploy.sh [-b BRANCH | -t TAG] [--check]
+Execute na raiz do projeto. Sem -b ou -t, usa o código atual, inclusive
+alterações sem commit. A configuração vem do ambiente ou do .env local.
+  -b NOME  Usa a branch local ou, se ausente, a cópia local de origin/NOME.
+  -t NOME  Usa a tag disponível localmente.
   --check  Monta e valida o pacote sem acessar o servidor.
   --help   Exibe esta ajuda.
 FIM
+}
+
+ler_opcoes() {
+  referencia=""
+  somente_validar=false
+  while (( $# )); do
+    case "$1" in
+      -b|-t)
+        [[ -z "$referencia" ]] || falhar "Informe apenas uma branch (-b) ou uma tag (-t)"
+        [[ -n "${2:-}" && "${2:-}" != -* ]] || falhar "Informe um nome após $1"
+        if [[ "$1" == -b ]]; then
+          referencia="refs/heads/$2"
+        else
+          referencia="refs/tags/$2"
+        fi
+        shift 2 ;;
+      --check) somente_validar=true; shift ;;
+      --help|-h) ajuda; exit 0 ;;
+      *) falhar "Opção desconhecida. Consulte ./deploy.sh --help" ;;
+    esac
+  done
 }
 
 # Só aceita as chaves conhecidas. O conteúdo do .env nunca é executado.
@@ -61,12 +85,16 @@ validar_ssh() {
   [[ "${SSH_PASSWORD:-}" != *$'\n'* && "${SSH_PASSWORD:-}" != *$'\r'* ]] || falhar "SSH_PASSWORD deve ocupar uma linha"
 }
 
-validar_arquivo() {
+validar_caminho() {
   local caminho="$1"
   [[ "$caminho" =~ ^[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*$ ]] || falhar "Caminho relativo inválido: $caminho"
   case "/$caminho/" in
     */../*|*/./*|*/.env*|*/.git/*|/release.env/) falhar "Caminho reservado ou inseguro: $caminho" ;;
   esac
+}
+
+validar_arquivo() {
+  local caminho="$1"
   [[ -e "$caminho" && ! "$caminho" -ef .env ]] || falhar "Entrada ausente ou reservada: $caminho"
   while true; do
     [[ ! -L "$caminho" ]] || falhar "Link simbólico no caminho: $caminho"
@@ -74,6 +102,35 @@ validar_arquivo() {
     caminho="${caminho%/*}"
   done
 }
+
+extrair_referencia() {
+  local ref="$referencia" objeto commit
+  exigir git
+  git check-ref-format "$ref" || falhar "Nome de branch ou tag inválido: $ref"
+  git rev-parse --show-toplevel >/dev/null || falhar "Execute em um repositório Git"
+  if [[ "$ref" == refs/heads/* ]] && ! git show-ref --verify --quiet "$ref"; then
+    ref="refs/remotes/origin/${ref#refs/heads/}"
+  fi
+  objeto="$(git show-ref --verify --hash "$ref" 2>/dev/null)" || falhar "Referência Git não encontrada: $referencia"
+  commit="$(git rev-parse --verify --quiet "$objeto^{commit}")" || falhar "A referência não aponta para um commit: $ref"
+  printf 'Usando %s no commit %s\n' "$ref" "$commit"
+  mkdir "$temporario/origem"
+  git archive --format=tar "$commit" -- "$@" | tar -xpf - -C "$temporario/origem"
+}
+
+copiar_arquivos() (
+  local caminho
+  for caminho in "$@"; do validar_caminho "$caminho"; done
+  if [[ -n "$referencia" ]]; then
+    extrair_referencia "$@"
+    cd "$temporario/origem"
+  fi
+  for caminho in "$@"; do validar_arquivo "$caminho"; done
+  [[ -f "$DEPLOY_COMPOSE_FILE" ]] || falhar "DEPLOY_COMPOSE_FILE deve ser um arquivo"
+  tar "${opcoes_tar[@]}" --exclude='.git' --exclude='.env*' --exclude='.DS_Store' \
+    --exclude='node_modules' --exclude='.venv' --exclude='__pycache__' --exclude='*.pyc' \
+    -cf - -- "$@" | tar -xpf - -C "$projeto"
+)
 
 # O Compose local valida uma cópia isolada, sem acesso ao .env de deploy pelo pacote.
 preparar_pacote() {
@@ -83,17 +140,13 @@ preparar_pacote() {
     read -r -a arquivos <<< "$DEPLOY_FILES"
   fi
   arquivos+=("$DEPLOY_COMPOSE_FILE")
-  for caminho in "${arquivos[@]}"; do validar_arquivo "$caminho"; done
-  [[ -f "$DEPLOY_COMPOSE_FILE" ]] || falhar "DEPLOY_COMPOSE_FILE deve ser um arquivo"
   mkdir "$projeto"
   opcoes_tar=(--no-xattrs --no-acls)
   if [[ "$(tar --version)" == *bsdtar* ]]; then
     opcoes_tar+=(--no-fflags --no-mac-metadata)
   fi
   export COPYFILE_DISABLE=1
-  tar "${opcoes_tar[@]}" --exclude='.git' --exclude='.env*' --exclude='.DS_Store' \
-    --exclude='node_modules' --exclude='.venv' --exclude='__pycache__' --exclude='*.pyc' \
-    -cf - -- "${arquivos[@]}" | tar -xpf - -C "$projeto"
+  copiar_arquivos "${arquivos[@]}"
   for caminho in "${arquivos[@]}"; do
     [[ -e "$projeto/$caminho" ]] || falhar "Entrada excluída do pacote: $caminho"
   done
@@ -176,13 +229,7 @@ $(programa_remoto)"
   fi
 }
 
-(( $# <= 1 )) || falhar "Consulte ./deploy.sh --help"
-case "${1:-}" in
-  --help|-h) ajuda; exit 0 ;;
-  --check|'') ;;
-  *) falhar "Opção desconhecida. Consulte ./deploy.sh --help" ;;
-esac
-
+ler_opcoes "$@"
 ler_configuracao
 export -n SSH_PASSWORD
 validar_destino
@@ -194,7 +241,7 @@ projeto="$temporario/projeto"
 release_id="$DEPLOY_VERSION-$(date -u +%Y%m%d%H%M%S)-${temporario##*.}"
 printf 'Validando %s na versão %s...\n' "$DEPLOY_PROJECT" "$DEPLOY_VERSION"
 preparar_pacote
-if [[ "${1:-}" == --check ]]; then
+if [[ "$somente_validar" == true ]]; then
   printf 'Pacote validado. Nenhuma conexão SSH foi realizada.\n'
   exit 0
 fi

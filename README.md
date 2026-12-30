@@ -29,6 +29,20 @@ DEPLOY_VERSION=1.2.3 ../maveric-deploy-base/deploy.sh
 
 Também é possível copiar `deploy.sh` para a raiz do projeto, executar `chmod +x deploy.sh` e usar `./deploy.sh`. Consulte `./deploy.sh --help` para ver as opções.
 
+## Escolha do código
+
+| Comando | Código enviado |
+| --- | --- |
+| `./deploy.sh` | Arquivos atuais da aplicação, inclusive alterações sem commit e arquivos novos nas pastas selecionadas. |
+| `./deploy.sh -b feature/pagamentos` | Último commit da branch local `feature/pagamentos`. Se ela não existir, usa a cópia local de `origin/feature/pagamentos`. |
+| `./deploy.sh -t v1.2.3` | Commit da tag local `v1.2.3`. |
+
+Use apenas uma das opções `-b` e `-t` por vez. Ambas exigem Git e extraem os arquivos da referência em uma pasta temporária, sem trocar de branch nem alterar seus arquivos. O script não executa `git fetch`. Atualize as referências antes de publicar se precisar de mudanças do remoto.
+
+O Compose e os caminhos de `DEPLOY_FILES` vêm do código selecionado. A configuração de deploy e o arquivo indicado em `DEPLOY_APP_ENV` continuam locais. A seleção de branch ou tag não altera `DEPLOY_VERSION`.
+
+Para validar qualquer uma das três opções sem publicar, acrescente `--check`, por exemplo `./deploy.sh -t v1.2.3 --check`.
+
 ## Configuração
 
 Use uma linha `CHAVE=valor` por opção. Variáveis do ambiente têm prioridade, inclusive quando vazias. Sem `.env`, forneça todas as opções obrigatórias pelo ambiente. O script aceita aspas externas simples ou duplas, lê os valores literalmente e ignora chaves desconhecidas. Coloque comentários em linhas separadas. Não use `export`, expansão de variáveis ou comandos no arquivo.
